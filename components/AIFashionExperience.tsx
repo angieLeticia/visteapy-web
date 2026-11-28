@@ -2,17 +2,9 @@
 
 import { useState, useRef, useCallback, ChangeEvent, DragEvent } from "react";
 import BeforeAfterSlider from "@/components/ui/BeforeAfterSlider";
+import { catalog, type CatalogItem } from "@/lib/ia/catalog";
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
-interface CatalogItem {
-  id: number;
-  name: string;
-  category: string;
-  colors: string[];
-  price: string;
-  image: string;
-}
-
 interface TryOnResult {
   description: string;
   favoredParts: string[];
@@ -35,16 +27,6 @@ interface RecsResult {
   recommendations: RecItem[];
 }
 
-// ─── Catalog ───────────────────────────────────────────────────────────────────
-const catalog: CatalogItem[] = [
-  { id: 1, name: "Vestido Lino Mediterráneo", category: "Vestidos", colors: ["blanco", "beige", "terracota"], price: "$89.900", image: "https://images.unsplash.com/photo-1515372039744-b8f02a3ae446?w=400" },
-  { id: 2, name: "Blusa Seda Nocturna", category: "Blusas", colors: ["negro", "vino", "azul marino"], price: "$54.900", image: "https://images.unsplash.com/photo-1503342217505-b0a15ec3261c?w=400" },
-  { id: 3, name: "Jean Boyfriend Clásico", category: "Pantalones", colors: ["azul medio", "negro", "gris"], price: "$79.900", image: "https://images.unsplash.com/photo-1617178388553-a9d022974a5c?w=400" },
-  { id: 4, name: "Chaqueta Oversize Camel", category: "Outerwear", colors: ["camel", "crema", "beige oscuro"], price: "$134.900", image: "https://images.unsplash.com/photo-1591047139829-d91aecb6caea?w=400" },
-  { id: 5, name: "Falda Midi Floral", category: "Faldas", colors: ["verde salvia", "rosa palo", "mostaza"], price: "$64.900", image: "https://images.unsplash.com/photo-1583496661160-fb5218d0e1d1?w=400" },
-  { id: 6, name: "Conjunto Lino Verano", category: "Conjuntos", colors: ["blanco roto", "celeste", "coral"], price: "$109.900", image: "https://images.unsplash.com/photo-1469334031218-e382a71b716b?w=400" },
-];
-
 // ─── Design Tokens ─────────────────────────────────────────────────────────────
 const C = {
   bg: "#FAFAF8",
@@ -64,20 +46,6 @@ const F = {
 };
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
-function fileToBase64(file: File): Promise<{ base64: string; mediaType: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      const [header, base64] = result.split(",");
-      const mediaType = header.match(/:(.*?);/)?.[1] ?? "image/jpeg";
-      resolve({ base64, mediaType });
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
-
 function compressImage(dataUrl: string, maxPx = 768): Promise<string> {
   return new Promise((resolve) => {
     const img = new Image();
@@ -88,32 +56,32 @@ function compressImage(dataUrl: string, maxPx = 768): Promise<string> {
       const canvas = document.createElement("canvas");
       canvas.width = w;
       canvas.height = h;
-      canvas.getContext("2d")!.drawImage(img, 0, 0, w, h);
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#FFFFFF"; // las prendas con fondo transparente no quedan en negro
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
       resolve(canvas.toDataURL("image/jpeg", 0.82));
     };
     img.src = dataUrl;
   });
 }
 
-async function callClaude(payload: object): Promise<string> {
-  const apiKey = process.env.NEXT_PUBLIC_ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error("Falta NEXT_PUBLIC_ANTHROPIC_API_KEY en tu .env.local.");
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
+// La IA se llama desde el servidor (app/api/estilista): el navegador nunca ve la clave.
+async function askStylist(payload: {
+  mode: "tryon" | "recs";
+  photo: string;
+  garmentId?: number;
+  garmentImage?: string;
+  garmentCategory?: string;
+}): Promise<string> {
+  const res = await fetch("/api/estilista", {
     method: "POST",
-    headers: {
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-      "content-type": "application/json",
-      "anthropic-dangerous-direct-browser-access": "true",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error((err as { error?: { message?: string } })?.error?.message ?? `Error ${res.status}`);
-  }
-  const data = (await res.json()) as { content: Array<{ text: string }> };
-  return data.content[0].text;
+  const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+  if (!res.ok || !data.text) throw new Error(data.error ?? `Error ${res.status}`);
+  return data.text;
 }
 
 function parseJSON<T>(raw: string): T | null {
@@ -960,7 +928,6 @@ export default function AIFashionExperience() {
     startMsgRotation();
 
     try {
-      const { base64, mediaType } = await fileToBase64(tryFile);
       const garment = garmentMode === "catalog" ? catalog.find((c) => c.id === garmentId)! : null;
       const garmImg =
         garmentMode === "catalog"
@@ -1005,37 +972,16 @@ export default function AIFashionExperience() {
 
       // Claude styling analysis
       setTryLoadingMsg("La estilista IA está analizando tu look…");
-      const raw = await callClaude({
-        model: "claude-sonnet-4-6",
-        max_tokens: 1000,
-        system: `Eres una estilista personal de moda de lujo con 20 años de experiencia en colorimetría y morfología corporal. Analiza las dos imágenes: la primera es la foto de la persona, la segunda es la prenda. Responde ÚNICAMENTE con un objeto JSON válido y sin texto adicional, siguiendo esta estructura exacta:
-{
-  "description": "descripción visual cálida y detallada (2-3 oraciones) de cómo se ve la prenda en esta persona específica",
-  "favoredParts": ["parte del cuerpo que favorece 1", "parte 2", "parte 3"],
-  "accessories": "sugerencia concreta de accesorios",
-  "shoes": "sugerencia concreta de calzado",
-  "complementaryColors": "colores que completan el look",
-  "verdict": "veredicto final inspirador en 1-2 oraciones",
-  "stars": número entero del 1 al 5
-}`,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "image", source: { type: "base64", media_type: mediaType, data: base64 } },
-              garment
-                ? { type: "image" as const, source: { type: "url" as const, url: garment.image.replace("?w=400", "?w=600") } }
-                : { type: "image" as const, source: { type: "base64" as const, media_type: (customGarmImg!.match(/:(.*?);/)?.[1] ?? "image/png") as "image/jpeg" | "image/png" | "image/gif" | "image/webp", data: customGarmImg!.split(",")[1] } },
-              {
-                type: "text",
-                text: garment
-                  ? `Analiza cómo se vería "${garment.name}" (${garment.category}, disponible en: ${garment.colors.join(", ")}) en esta persona. Sé cálida, visual y específica como una estilista de lujo.`
-                  : `Analiza cómo se vería esta prenda personalizada de tipo ${customGarmCategory} en esta persona. Sé cálida, visual y específica como una estilista de lujo.`,
-              },
-            ],
-          },
-        ],
-      });
+      const raw = await askStylist(
+        garment
+          ? { mode: "tryon", photo: compressedPhoto, garmentId: garment.id }
+          : {
+              mode: "tryon",
+              photo: compressedPhoto,
+              garmentImage: await compressImage(customGarmImg!, 768),
+              garmentCategory: customGarmCategory,
+            }
+      );
       const parsed = parseJSON<TryOnResult>(raw);
       if (!parsed) throw new Error("La IA devolvió una respuesta inválida. Intenta nuevamente.");
       setTryResult(parsed);
@@ -1054,42 +1000,7 @@ export default function AIFashionExperience() {
     setRecsError(null);
     setRecsResult(null);
     try {
-      const { base64, mediaType } = await fileToBase64(recFile);
-      const catalogStr = catalog
-        .map((i) => `ID:${i.id} | "${i.name}" | ${i.category} | Colores: ${i.colors.join(", ")} | ${i.price}`)
-        .join("\n");
-      const raw = await callClaude({
-        model: "claude-sonnet-4-6",
-        max_tokens: 1000,
-        system: `Eres una estilista personal experta en colorimetría y morfología corporal. Analiza la foto de la persona y selecciona las 3 prendas del catálogo que mejor le favorezcan. Responde ÚNICAMENTE con un objeto JSON válido y sin texto adicional:
-{
-  "analysis": {
-    "skinTone": "descripción del tono de piel y su paleta favorecida",
-    "bodyType": "silueta percibida en 3-5 palabras",
-    "style": "estilo general percibido en 3-5 palabras"
-  },
-  "recommendations": [
-    {
-      "productId": número (del catálogo),
-      "compatibility": número del 72 al 97,
-      "reason": "razón personalizada de 2-3 oraciones mencionando piel, silueta o cabello específicamente",
-      "highlight": "beneficio más destacado en máximo 7 palabras"
-    }
-  ]
-}
-
-Catálogo disponible:
-${catalogStr}`,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "image", source: { type: "base64", media_type: mediaType, data: base64 } },
-              { type: "text", text: "Analiza mi foto y recomiéndame las 3 prendas del catálogo que más me favorezcan con un análisis personalizado y detallado." },
-            ],
-          },
-        ],
-      });
+      const raw = await askStylist({ mode: "recs", photo: await compressImage(recPhoto!, 1024) });
       const parsed = parseJSON<RecsResult>(raw);
       if (!parsed) throw new Error("La IA devolvió una respuesta inválida. Intenta nuevamente.");
       setRecsResult(parsed);
